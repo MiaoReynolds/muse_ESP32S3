@@ -1,0 +1,7 @@
+.venv/
+token-setup-result.json
+logs/
+*.secret
+*.secret.tmp
+__pycache__/
+output/

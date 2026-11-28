@@ -1,0 +1,7 @@
+{
+  "provider": "volcengine",
+  "resource_id": "seed-tts-1.0",
+  "speaker": "zh_female_yingtaowanzi_mars_bigtts",
+  "fallback_local": true,
+  "note": "示意配置，不含密钥。使用 scripts/configure-cloud-tts.ps1 本机窗口验证并启用。"
+}

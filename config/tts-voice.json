@@ -1,0 +1,9 @@
+{
+  "powershell": "C:\\Program Files\\WindowsApps\\OpenAI.CodexPrimaryRuntime.v26-1119-907-0_26.1119.907.0_x64__3k8sg7r9htsxt\\dependencies\\native\\powershell\\pwsh.exe",
+  "voice": "Microsoft Yaoyao",
+  "provider": "minimax",
+  "fallback_local": false,
+  "cloud_service": "minimax",
+  "speech_model": "speech-2.8-hd",
+  "speaker_id": "Chinese (Mandarin)_Cute_Spirit"
+}
