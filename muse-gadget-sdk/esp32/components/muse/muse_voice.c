@@ -149,6 +149,9 @@ static inline bool hands_free_off(void)
 static volatile bool s_monitor;
 static volatile float s_monitor_db = -100.0f;
 static volatile bool s_chirp;
+#if CONFIG_MUSE_GARDEN
+static atomic_uint s_crunch_at_ms;
+#endif
 static volatile bool s_loopback;
 static volatile bool s_mp3test;
 static atomic_int s_call_view;
@@ -646,7 +649,8 @@ static bool hatch_reply(bool *delivered, const char *opening)
     static char page[MUSE_CAPTION_MAX];
     char incomplete[sizeof(text)] = "";
     bool done = false, speaking = false, replied = false;
-    size_t played = 0;
+    size_t played = 0, written = 0;
+    unsigned write_failures = 0;
     int progress_message = -1;
     int progress_logged = -1;
     float progress = 0;
@@ -712,28 +716,47 @@ static bool hatch_reply(bool *delivered, const char *opening)
             return true;
         }
         size_t n = muse_hatch_turn_read(buf, MUSE_AUDIO_CHUNK, speaking || done ? 0 : 20);
+        bool output_disabled = write_failures >= 3;
+        esp_err_t output = ESP_OK;
         if (n) {
-            atomic_store(&s_reply_waiting, false);
+            atomic_store(&s_reply_waiting, output_disabled);
             if (!speaking) {
                 speaking = true;
                 muse_state_set_mode(MUSE_MODE_SPEAKING);
                 ESP_LOGI(TAG, "reply audio after %.2fs", (esp_timer_get_time() - t0) / 1e6);
             }
-            muse_state_set_level(muse_audio_level(buf, n));
-            muse_audio_write(buf, n);
+            muse_state_set_level(output_disabled ? 0 : muse_audio_level(buf, n));
+            if (!output_disabled) {
+                output = muse_audio_write(buf, n);
+                if (output == ESP_OK) written += n;
+            }
             last_audio_us = esp_timer_get_time();
             played += n;
         } else if (done) {
             atomic_store(&s_reply_waiting, true);
-            muse_state_set_progress(!incomplete[0] && played ? 1 : 0);
+            muse_state_set_progress(!incomplete[0] && written ? 1 : 0);
             ESP_LOGI(TAG, "reply progress: %s", incomplete[0] ? "incomplete" : "complete");
             break;
         } else if (speaking) {
             /* Between messages: keep the speaker fed so it doesn't replay stale DMA. */
             muse_state_set_level(0);
-            muse_audio_write(silence, MUSE_AUDIO_CHUNK);
+            if (!output_disabled) output = muse_audio_write(silence, MUSE_AUDIO_CHUNK);
             if (esp_timer_get_time() - last_audio_us >= REPLY_AUDIO_GAP_US) {
                 atomic_store(&s_reply_waiting, true);
+            }
+        }
+        if (n || speaking) {
+            if (output != ESP_OK && ++write_failures == 3) {
+                ESP_LOGW(TAG, "reply audio output failed repeatedly; continuing with text");
+                atomic_store(&s_reply_waiting, true);
+                muse_state_set_level(0);
+            } else if (output == ESP_OK && !output_disabled) {
+                write_failures = 0;
+            }
+            /* A failed write no longer paces the loop. Keep captions readable
+             * and give the input task time to receive an interrupting press. */
+            if (output_disabled || output != ESP_OK) {
+                vTaskDelay(pdMS_TO_TICKS(20));
             }
         }
         if (speaking) {
@@ -763,7 +786,7 @@ static bool hatch_reply(bool *delivered, const char *opening)
     }
     muse_state_set_level(0);
     muse_wakeword_set_playback(false);
-    ESP_LOGI(TAG, "muse reply: %.2fs of audio, %.2fs total", (double)played / MUSE_AUDIO_RATE,
+    ESP_LOGI(TAG, "muse reply: %.2fs of audio, %.2fs total", (double)written / MUSE_AUDIO_RATE,
              (esp_timer_get_time() - t0) / 1e6);
     if (incomplete[0]) {
         ESP_LOGW(TAG, "muse: %s", incomplete);
@@ -771,24 +794,18 @@ static bool hatch_reply(bool *delivered, const char *opening)
         go_idle(incomplete);
         return false;
     }
-    if (!played) {
-        /* No speech (TTS unavailable): leave the reply text up for a moment. */
-        vTaskDelay(pdMS_TO_TICKS(2500));
-    } else {
-        /* Keep the final caption and full ring visible long enough to register.
-         * A new press still interrupts immediately and starts the next note. */
-        for (int elapsed = 0; elapsed < REPLY_COMPLETE_HOLD_MS;
-             elapsed += REPLY_COMPLETE_POLL_MS) {
-            if (got_event(MUSE_PTT_DOWN)) {
-                ESP_LOGI(TAG, "reply interrupted after completion");
-                atomic_store(&s_reply_waiting, false);
-                muse_hatch_turn_cancel();
-                muse_state_set_progress(0);
-                muse_state_set_level(0);
-                return true;
-            }
-            vTaskDelay(pdMS_TO_TICKS(REPLY_COMPLETE_POLL_MS));
+    /* Keep the final caption readable, with or without speech. */
+    int hold_ms = written ? REPLY_COMPLETE_HOLD_MS : 2500;
+    for (int elapsed = 0; elapsed < hold_ms; elapsed += REPLY_COMPLETE_POLL_MS) {
+        if (got_event(MUSE_PTT_DOWN)) {
+            ESP_LOGI(TAG, "reply interrupted after completion");
+            atomic_store(&s_reply_waiting, false);
+            muse_hatch_turn_cancel();
+            muse_state_set_progress(0);
+            muse_state_set_level(0);
+            return true;
         }
+        vTaskDelay(pdMS_TO_TICKS(REPLY_COMPLETE_POLL_MS));
     }
     atomic_store(&s_reply_waiting, false);
     return false;
@@ -1795,6 +1812,17 @@ static void voice_task(void *arg)
                 }
                 continue;
             }
+#if CONFIG_MUSE_GARDEN
+            unsigned crunch_at = atomic_exchange(&s_crunch_at_ms, 0);
+            if (crunch_at && (unsigned)(esp_timer_get_time() / 1000) - crunch_at < 120 &&
+                !asleep && !press_waiting() && muse_state_mode(NULL) == MUSE_MODE_IDLE &&
+                muse_settings_speaker_on() && muse_settings_volume() > 0) {
+                muse_wakeword_set_playback(true);
+                muse_audio_crunch();
+                muse_wakeword_set_playback(false);
+                pre_reset();
+            }
+#endif
             /* The 20 ms read paces this loop. */
             idle_capture();
             if (xQueueReceive(s_queue, &ev, 0) != pdTRUE) {
@@ -1978,6 +2006,13 @@ void muse_voice_request_chirp(void)
     s_chirp = true;
     muse_state_nudge();
 }
+
+#if CONFIG_MUSE_GARDEN
+void muse_voice_request_crunch(void)
+{
+    atomic_store(&s_crunch_at_ms, (unsigned)(esp_timer_get_time() / 1000));
+}
+#endif
 
 void muse_voice_request_loopback(void)
 {

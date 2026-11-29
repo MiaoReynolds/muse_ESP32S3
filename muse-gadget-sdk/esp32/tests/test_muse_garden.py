@@ -59,6 +59,43 @@ int main(int argc, char **argv) {
         if(i%10==0) muse_pixel_interact(1+i/10,pose.t);
         muse_pixel_render(&pose); muse_pixel_scale(frame,466,0,465,0,465);
     }
+    pose=(muse_pose_t){.mode=MUSE_MODE_IDLE,.t=40};
+    unsigned full_food[MUSE_FOOD_COUNT] = {0};
+    for (int food=MUSE_FOOD_BURGER;food<MUSE_FOOD_COUNT;food++) {
+        pose.food=food;
+        for (int i=0;i<40;i++) {
+            pose.eat_t=i*.04f;
+            muse_pixel_render(&pose);
+            muse_pixel_scale(frame,466,0,465,0,465);
+            unsigned pixels=region(145,145,325,315);
+            if (i==0) full_food[food]=pixels;
+            if (i==18 || i==38) assert(pixels!=full_food[food]);
+        }
+        for (int earlier=MUSE_FOOD_BURGER;earlier<food;earlier++)
+            assert(full_food[food]!=full_food[earlier]);
+    }
+    pose.mode=MUSE_MODE_LISTENING;
+    pose.eat_t=.2f;
+    muse_pixel_render(&pose); muse_pixel_scale(frame,466,0,465,0,465);
+    unsigned listening=region(145,145,325,315);
+    pose.food=MUSE_FOOD_NONE;
+    muse_pixel_render(&pose); muse_pixel_scale(frame,466,0,465,0,465);
+    assert(region(145,145,325,315)==listening);
+
+    pose=(muse_pose_t){.mode=MUSE_MODE_IDLE,.t=50};
+    uint16_t classic[64*64]={0}, idle[64*64];
+    int32_t left,top,right,bottom;
+    assert(muse_pixel_render_classic(&pose,classic,1,&left,&top,&right,&bottom));
+    memcpy(idle,classic,sizeof(idle));
+    for(int action=2;action<=3;action++) {
+        muse_pixel_interact(action,49.86f);
+        assert(muse_pixel_render_classic(&pose,classic,1,&left,&top,&right,&bottom));
+        assert(memcmp(idle,classic,sizeof(idle)));
+    }
+    muse_pixel_interact(0,50);
+    pose.food=MUSE_FOOD_BURGER;
+    assert(muse_pixel_render_classic(&pose,classic,1,&left,&top,&right,&bottom));
+    assert(memcmp(idle,classic,sizeof(idle)));
 }
 ''')
             command = [*shlex.split(os.environ.get('CC', 'cc')), '-std=gnu11', '-O1', '-g',

@@ -30,6 +30,7 @@
 
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_random.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -110,7 +111,7 @@ static const char *TAG = "muse_ui";
 #endif
 #define GARDEN_CONTROL_X 143
 #define GARDEN_CONTROL_Y 120   /* mirrored centers: equal radial bezel clearance */
-#define GARDEN_CONTROL_R 187   /* rounded hypot(143,120), for the middle-right button */
+#define GARDEN_CONTROL_R 187   /* rounded hypot(143,120), for the middle buttons */
 #define SPEAKER_GROW_PX 8       /* how much the speaker button swells while held */
 #define SPEAKER_HOLD_MS 400     /* LVGL's long press */
 #define VOLUME_HINT_HOLD_MS 450
@@ -157,6 +158,16 @@ static bool s_volume_panel_open, s_volume_panel_moved, s_volume_panel_muted_hold
 static int s_volume_panel_value;
 static lv_point_t s_volume_panel_press;
 static int s_garden_press_y;
+static bool s_classic_active;
+static lv_obj_t *s_classic_tile;
+static lv_obj_t *s_classic_mic, *s_classic_speaker, *s_classic_speaker_icon;
+static lv_obj_t *s_classic_caption;
+static uint32_t s_classic_caption_version;
+static lv_indev_t *s_mic_indev;
+static lv_timer_t *s_frame_timer;
+static int64_t s_last_avatar_frame_us, s_motion_fast_until_us;
+#define GARDEN_IDLE_MIN_FRAME_US 70000
+#define GARDEN_SLEEP_FRAME_MS 120
 static void garden_volume_open(void);
 static void garden_volume_close(void);
 #endif
@@ -167,6 +178,14 @@ static bool s_note_listening;   /* a toggled note is recording: keep its face up
  * read from any task (single word, benign if briefly stale). */
 static volatile bool s_face_active = true;
 static lv_obj_t *s_face;
+static void release_touch_mic(void);
+
+#if CONFIG_MUSE_GARDEN
+static bool avatar_page_active(void)
+{
+    return s_face_active || s_classic_active;
+}
+#endif
 
 static void update_tileview_swipe(void)
 {
@@ -183,12 +202,33 @@ static void update_tileview_swipe(void)
     }
 }
 
+#if CONFIG_MUSE_GARDEN
+static void finish_avatar_input(void)
+{
+    s_last_avatar_frame_us = 0;
+    s_volume_swipe = (muse_volume_swipe_t){0};
+    s_volume_swiping = false;
+    release_touch_mic();
+    garden_volume_close();
+    update_tileview_swipe();
+}
+#endif
+
 static void tile_changed_cb(lv_event_t *e)
 {
     lv_obj_t *tv = lv_event_get_target(e);
-    s_face_active = (lv_tileview_get_tile_active(tv) == s_face);
+    lv_obj_t *active = lv_tileview_get_tile_active(tv);
+#if CONFIG_MUSE_GARDEN
+    bool changed = s_face_active != (active == s_face) ||
+                   s_classic_active != (active == s_classic_tile);
+    s_classic_active = active == s_classic_tile;
+#endif
+    s_face_active = active == s_face;
+#if CONFIG_MUSE_GARDEN
+    if (changed) finish_avatar_input();
+#endif
 #if CONFIG_MUSE_LATEST_REPLY
-    muse_latest_reply_set_visible(lv_tileview_get_tile_active(tv) == muse_latest_reply_tile());
+    muse_latest_reply_set_visible(active == muse_latest_reply_tile());
 #endif
 }
 
@@ -231,7 +271,11 @@ static lv_obj_t *s_settings;
 #if CONFIG_MUSE_GARDEN
 #define CLASSIC_OFFSET 1
 #define CLASSIC_SCALE 5
-static lv_obj_t *s_classic_tile, *s_classic_image;
+static lv_obj_t *s_classic_image;
+static lv_obj_t *s_food_bar, *s_mood_bar;
+static muse_food_t s_meal;
+static float s_meal_start;
+static unsigned s_meal_bites;
 static lv_image_dsc_t s_classic_src;
 static uint16_t *s_classic_pixels;
 #else
@@ -649,55 +693,85 @@ static void color_mic(lv_obj_t *icon, uint32_t color)
 
 static void set_mic_color(uint32_t color)
 {
-    color_mic(s_mic_icon, color);   /* legacy face icon only */
+    color_mic(s_mic_icon, color);
+#if CONFIG_MUSE_GARDEN
+    color_mic(s_classic_mic, color);
+#endif
+}
+
+static void release_touch_mic(void)
+{
+    if (!s_touch_talk_down) return;
+    muse_input_touch_talk(false);
+    s_touch_talk_down = false;
+#if CONFIG_MUSE_GARDEN
+    s_mic_indev = NULL;
+#endif
+    update_tileview_swipe();
 }
 
 static void on_touch_mic(lv_event_t *e)
 {
     switch (lv_event_get_code(e)) {
     case LV_EVENT_PRESSED:
+        if (s_touch_talk_down) break;
+#if CONFIG_MUSE_GARDEN
+        s_mic_indev = lv_indev_active();
+#endif
         s_touch_talk_down = true;
         update_tileview_swipe();
         muse_input_touch_talk(true);
         break;
     case LV_EVENT_RELEASED:
     case LV_EVENT_PRESS_LOST:
-        muse_input_touch_talk(false);
-        s_touch_talk_down = false;
-        update_tileview_swipe();
+    case LV_EVENT_INDEV_RESET:
+        release_touch_mic();
         break;
     default:
         break;
     }
 }
 
+#if CONFIG_MUSE_GARDEN
+static void on_lock_clicked(lv_event_t *e)
+{
+    (void)e;
+    muse_state_set_asleep(true);
+}
+#endif
+
 /* Icons beside the physical buttons, in place of an instruction caption. */
-static void build_button_icons(lv_obj_t *face)
+static void build_button_icons(lv_obj_t *face, lv_obj_t **mic_out, lv_obj_t **aux_out)
 {
     if (muse_board->rim_controls) return;   /* dedicated rim hints below */
     const muse_button_hint_t *t = &muse_board->talk_hint, *a = &muse_board->aux_hint;
-    s_mic_icon = make_mic(face, s_tall ? 24 : s_small ? 12 : 26);
+    lv_obj_t *mic = make_mic(face, s_tall ? 24 : s_small ? 12 : 26);
 #if CONFIG_MUSE_GARDEN
     /* Reuse the existing icon object, including its input/visibility handling. */
-    lv_obj_set_size(s_mic_icon, SPEAKER_PX, SPEAKER_PX);
-    lv_obj_set_style_pad_all(s_mic_icon, (SPEAKER_PX - 26) / 2, 0);
-    lv_obj_set_style_radius(s_mic_icon, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_opa(s_mic_icon, LV_OPA_60, 0);
-    muse_theme_set_style_bg_color(s_mic_icon, lv_color_hex(COLOR_METER_OFF), 0);
+    lv_obj_set_size(mic, SPEAKER_PX, SPEAKER_PX);
+    lv_obj_set_style_pad_all(mic, (SPEAKER_PX - 26) / 2, 0);
+    lv_obj_set_style_radius(mic, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_opa(mic, LV_OPA_60, 0);
+    muse_theme_set_style_bg_color(mic, lv_color_hex(COLOR_METER_OFF), 0);
 #endif
-    lv_obj_align(s_mic_icon, t->align, t->x, t->y);
+    lv_obj_align(mic, t->align, t->x, t->y);
 #if CONFIG_MUSE_GARDEN
-    lv_obj_align(s_mic_icon, LV_ALIGN_CENTER, GARDEN_CONTROL_X,
+    lv_obj_align(mic, LV_ALIGN_CENTER, GARDEN_CONTROL_X,
                  t->y < 0 ? -GARDEN_CONTROL_Y : GARDEN_CONTROL_Y);
 #endif
-    set_mic_color(COLOR_DIM);
-    if (muse_board->touch_talk) {
-        lv_obj_add_flag(s_mic_icon, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_set_ext_click_area(s_mic_icon, 12);
-        for (uint32_t i = 0; i < lv_obj_get_child_count(s_mic_icon); i++) {
-            lv_obj_remove_flag(lv_obj_get_child(s_mic_icon, i), LV_OBJ_FLAG_CLICKABLE);
+    color_mic(mic, COLOR_DIM);
+    *mic_out = mic;
+    if (muse_board->touch_talk
+#if CONFIG_MUSE_GARDEN
+        || muse_board->touch
+#endif
+    ) {
+        lv_obj_add_flag(mic, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_ext_click_area(mic, 12);
+        for (uint32_t i = 0; i < lv_obj_get_child_count(mic); i++) {
+            lv_obj_remove_flag(lv_obj_get_child(mic, i), LV_OBJ_FLAG_CLICKABLE);
         }
-        lv_obj_add_event_cb(s_mic_icon, on_touch_mic, LV_EVENT_ALL, NULL);
+        lv_obj_add_event_cb(mic, on_touch_mic, LV_EVENT_ALL, NULL);
     }
 
     /* Without touch the aux button opens the menu rather than sleeping. A board
@@ -705,22 +779,63 @@ static void build_button_icons(lv_obj_t *face)
     if (a->align == LV_ALIGN_DEFAULT) {
         return;
     }
-    s_aux_icon = make_label(face, s_small ? &lv_font_montserrat_14 : &lv_font_montserrat_28, COLOR_DIM);
-    lv_label_set_text(s_aux_icon, muse_board->touch ? LV_SYMBOL_POWER : LV_SYMBOL_LIST);
+    lv_obj_t *aux = make_label(face, s_small ? &lv_font_montserrat_14 : &lv_font_montserrat_28, COLOR_DIM);
+    lv_label_set_text(aux, muse_board->touch ? LV_SYMBOL_POWER : LV_SYMBOL_LIST);
 #if CONFIG_MUSE_GARDEN
-    lv_obj_set_size(s_aux_icon, SPEAKER_PX, SPEAKER_PX);
-    lv_obj_set_style_radius(s_aux_icon, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_opa(s_aux_icon, LV_OPA_60, 0);
-    lv_obj_set_style_text_align(s_aux_icon, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_set_style_pad_top(s_aux_icon, (SPEAKER_PX - 28) / 2, 0);
-    muse_theme_set_style_bg_color(s_aux_icon, lv_color_hex(COLOR_METER_OFF), 0);
+    lv_obj_set_size(aux, SPEAKER_PX, SPEAKER_PX);
+    lv_obj_set_style_radius(aux, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_opa(aux, LV_OPA_60, 0);
+    lv_obj_set_style_text_align(aux, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_pad_top(aux, (SPEAKER_PX - 28) / 2, 0);
+    muse_theme_set_style_bg_color(aux, lv_color_hex(COLOR_METER_OFF), 0);
 #endif
-    lv_obj_align(s_aux_icon, a->align, a->x, a->y);
+    lv_obj_align(aux, a->align, a->x, a->y);
 #if CONFIG_MUSE_GARDEN
-    lv_obj_align(s_aux_icon, LV_ALIGN_CENTER, GARDEN_CONTROL_X,
+    lv_obj_align(aux, LV_ALIGN_CENTER, GARDEN_CONTROL_X,
                  a->y < 0 ? -GARDEN_CONTROL_Y : GARDEN_CONTROL_Y);
+    lv_obj_add_flag(aux, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(aux, on_lock_clicked, LV_EVENT_SHORT_CLICKED, NULL);
 #endif
+    if (aux_out) *aux_out = aux;
 }
+
+#if CONFIG_MUSE_GARDEN
+static void increase_attribute(lv_obj_t *bar, int amount)
+{
+    if (!bar) return;
+    int value = lv_bar_get_value(bar);
+    if (value < 100) lv_bar_set_value(bar, LV_MIN(100, value + amount), LV_ANIM_OFF);
+}
+
+static void update_meal(muse_mode_t mode, float now)
+{
+    if (s_meal == MUSE_FOOD_NONE) return;
+    float elapsed = now - s_meal_start;
+    if (elapsed >= MUSE_MEAL_DURATION) {
+        increase_attribute(s_food_bar, 25);
+        s_meal = MUSE_FOOD_NONE;
+    } else if (mode != MUSE_MODE_IDLE) {
+        s_meal = MUSE_FOOD_NONE;
+    } else {
+        unsigned bites = muse_meal_bites(elapsed);
+        if (bites > s_meal_bites && avatar_page_active() && !muse_state_asleep()) {
+            muse_voice_request_crunch();
+        }
+        s_meal_bites = bites;
+    }
+}
+
+static void on_feed_clicked(lv_event_t *e)
+{
+    (void)e;
+    if (!avatar_page_active() || s_volume_panel_open || s_meal != MUSE_FOOD_NONE ||
+        muse_state_mode(NULL) != MUSE_MODE_IDLE) return;
+    s_meal = MUSE_FOOD_BURGER + esp_random() % (MUSE_FOOD_COUNT - 1);
+    s_meal_start = (float)esp_timer_get_time() / 1e6f;
+    s_meal_bites = 0;
+    muse_state_poke();
+}
+#endif
 
 static void on_canvas_clicked(lv_event_t *e)
 {
@@ -728,7 +843,12 @@ static void on_canvas_clicked(lv_event_t *e)
     if (!s_volume_swipe.claimed) {
         muse_state_make_happy();
 #if CONFIG_MUSE_GARDEN
-        muse_pixel_interact(1, (float)esp_timer_get_time()/1e6f);
+        int64_t touch_us = esp_timer_get_time();
+        muse_pixel_interact(1, (float)touch_us / 1e6f);
+        s_motion_fast_until_us = touch_us + 1200000;
+        if (avatar_page_active() && !s_volume_panel_open && muse_state_mode(NULL) == MUSE_MODE_IDLE) {
+            increase_attribute(s_mood_bar, 5);
+        }
 #endif
 #if CONFIG_MUSE_AVATAR_SYNC
         s_avatar_reaction_start=(float)esp_timer_get_time()/1e6f;
@@ -902,12 +1022,20 @@ static lv_obj_t *make_label(lv_obj_t *parent, const lv_font_t *font, uint32_t co
     return l;
 }
 
+static void style_speaker(lv_obj_t *button, lv_obj_t *icon, bool on)
+{
+    if (!button) return;
+    muse_theme_set_style_bg_color(button, lv_color_hex(on ? COLOR_METER_OFF : COLOR_LIT), 0);
+    muse_theme_set_style_text_color(icon, lv_color_hex(on ? COLOR_DIM : 0x000000), 0);
+    lv_label_set_text(icon, on ? LV_SYMBOL_VOLUME_MAX : LV_SYMBOL_MUTE);
+}
+
 static void show_speaker(bool on)
 {
-    /* Off is the one that stands out, like a lit flashlight button. */
-    muse_theme_set_style_bg_color(s_speaker, lv_color_hex(on ? COLOR_METER_OFF : COLOR_LIT), 0);
-    muse_theme_set_style_text_color(s_speaker_icon, lv_color_hex(on ? COLOR_DIM : 0x000000), 0);
-    lv_label_set_text(s_speaker_icon, on ? LV_SYMBOL_VOLUME_MAX : LV_SYMBOL_MUTE);
+    style_speaker(s_speaker, s_speaker_icon, on);
+#if CONFIG_MUSE_GARDEN
+    style_speaker(s_classic_speaker, s_classic_speaker_icon, on);
+#endif
     s_shown_speaker = on;
 }
 
@@ -963,26 +1091,28 @@ static void on_speaker_event(lv_event_t *e)
 }
 
 /* Upper left by the status icons, where a thumb finds it without covering the reply. */
-static void build_speaker(lv_obj_t *face, int x, int y)
+static void build_speaker(lv_obj_t *face, int x, int y, lv_obj_t **button_out, lv_obj_t **icon_out)
 {
-    s_speaker = lv_obj_create(face);
-    lv_obj_remove_style_all(s_speaker);
-    lv_obj_set_size(s_speaker, SPEAKER_PX, SPEAKER_PX);
-    lv_obj_set_style_radius(s_speaker, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_opa(s_speaker, LV_OPA_COVER, 0);
+    lv_obj_t *button = lv_obj_create(face);
+    lv_obj_remove_style_all(button);
+    lv_obj_set_size(button, SPEAKER_PX, SPEAKER_PX);
+    lv_obj_set_style_radius(button, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_opa(button, LV_OPA_COVER, 0);
 #if CONFIG_MUSE_GARDEN
-    lv_obj_set_style_bg_opa(s_speaker, LV_OPA_60, 0);
+    lv_obj_set_style_bg_opa(button, LV_OPA_60, 0);
 #endif
-    lv_obj_remove_flag(s_speaker, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_ext_click_area(s_speaker, 12);   /* a fingertip is bigger than the circle */
+    lv_obj_remove_flag(button, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_ext_click_area(button, 12);   /* a fingertip is bigger than the circle */
     static const lv_event_code_t EVENTS[] = { LV_EVENT_PRESSED, LV_EVENT_LONG_PRESSED, LV_EVENT_SHORT_CLICKED,
                                               LV_EVENT_RELEASED, LV_EVENT_PRESS_LOST };
     for (size_t i = 0; i < sizeof(EVENTS) / sizeof(EVENTS[0]); i++) {
-        lv_obj_add_event_cb(s_speaker, on_speaker_event, EVENTS[i], NULL);
+        lv_obj_add_event_cb(button, on_speaker_event, EVENTS[i], NULL);
     }
-    s_speaker_icon = make_label(s_speaker, &lv_font_montserrat_28, COLOR_DIM);
-    lv_obj_center(s_speaker_icon);
-    lv_obj_align(s_speaker, LV_ALIGN_CENTER, x, y);
+    lv_obj_t *icon = make_label(button, &lv_font_montserrat_28, COLOR_DIM);
+    lv_obj_center(icon);
+    lv_obj_align(button, LV_ALIGN_CENTER, x, y);
+    *button_out = button;
+    *icon_out = icon;
     show_speaker(muse_settings_speaker_on());
 }
 
@@ -1282,7 +1412,7 @@ static void build_answer(lv_obj_t *face, int ring_in)
 #endif
 
     if (muse_board->touch && !muse_board->rim_controls) {
-        build_speaker(face, spk_x, spk_y);
+        build_speaker(face, spk_x, spk_y, &s_speaker, &s_speaker_icon);
     }
 
     /* Out of the way while a page is up: the mode name, where Muse was. */
@@ -1465,11 +1595,15 @@ static void apply_text_size(void)
  * paging, Settings, images and the wake cover keep their own touch handling. */
 static bool volume_swipe_allowed(void)
 {
-    if (!muse_board->audio_init || !s_face_active || !s_swipe_enabled ||
+    lv_obj_t *tile = s_face;
+#if CONFIG_MUSE_GARDEN
+    if (s_classic_active) tile = s_classic_tile;
+#endif
+    if (!muse_board->audio_init || (!s_face_active && tile == s_face) || !s_swipe_enabled ||
         s_touch_talk_down || muse_state_asleep() || muse_menu_is_open() ||
         s_image_dsc.data || !lv_obj_has_flag(s_pair, LV_OBJ_FLAG_HIDDEN) ||
         !lv_obj_has_flag(s_cover, LV_OBJ_FLAG_HIDDEN) ||
-        (s_tv && lv_obj_get_scroll_x(s_tv) != lv_obj_get_x(s_face))) return false;
+        (s_tv && lv_obj_get_scroll_x(s_tv) != lv_obj_get_x(tile))) return false;
 #if CONFIG_MUSE_SMALL_FULL_REPLY
     if (s_full_reply) return false;
 #endif
@@ -1632,11 +1766,14 @@ static void on_volume_swipe(lv_event_t *e)
             s_volume_swiping = true;
             update_tileview_swipe();
         }
-    } else if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
-        if (code == LV_EVENT_RELEASED && s_volume_swipe.claimed && s_face_active) {
+    } else if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST ||
+               code == LV_EVENT_INDEV_RESET) {
+        if (code == LV_EVENT_RELEASED && s_volume_swipe.claimed && avatar_page_active()) {
             lv_indev_get_point(lv_indev_active(), &point);
             if (LV_ABS(point.y - s_garden_press_y) >= 30) {
-                muse_pixel_interact(point.y < s_garden_press_y ? 2 : 3, (float)esp_timer_get_time()/1e6f);
+                int64_t touch_us = esp_timer_get_time();
+                muse_pixel_interact(point.y < s_garden_press_y ? 2 : 3, (float)touch_us / 1e6f);
+                s_motion_fast_until_us = touch_us + 1200000;
                 muse_state_poke();
             }
         }
@@ -1701,6 +1838,87 @@ static void on_volume_swipe(lv_event_t *e)
 #include "muse_wakeword_glue.h"
 static lv_obj_t *s_listen_icon;   /* status line: "Hey Muse" listening is on */
 static int s_shown_listen = -1;   /* 0 hidden, 1 on but paused, 2 listening */
+#endif
+
+#if CONFIG_MUSE_GARDEN
+static void build_feed_button(lv_obj_t *face)
+{
+    lv_obj_t *button = lv_obj_create(face);
+    lv_obj_remove_style_all(button);
+    lv_obj_remove_flag(button, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(button, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_size(button, SPEAKER_PX, SPEAKER_PX);
+    lv_obj_align(button, LV_ALIGN_CENTER, -GARDEN_CONTROL_R, 0);
+    lv_obj_set_style_radius(button, LV_RADIUS_CIRCLE, 0);
+    muse_theme_set_style_bg_color(button, lv_color_hex(COLOR_METER_OFF), 0);
+    lv_obj_set_style_bg_opa(button, LV_OPA_60, 0);
+    lv_obj_set_style_bg_opa(button, LV_OPA_90, LV_STATE_PRESSED);
+    lv_obj_add_event_cb(button, on_feed_clicked, LV_EVENT_SHORT_CLICKED, NULL);
+
+    lv_obj_t *label = make_label(button, caption_font(), 0xffc464);
+#if CONFIG_MUSE_CJK_FONT
+    lv_label_set_text_static(label, "喂食");
+#else
+    lv_label_set_text_static(label, "Feed");
+#endif
+    lv_obj_remove_flag(label, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_center(label);
+}
+
+static void build_classic_attributes(lv_obj_t *tile)
+{
+    static const struct {
+        const char *label;
+        uint32_t color;
+        int value;
+        lv_obj_t **bar_out;
+    } attributes[] = {
+#if CONFIG_MUSE_CJK_FONT
+        {"生命值",   0xff7186, 100, NULL},
+        {"体力值",   0x71d9ab,  80, NULL},
+        {"进食",     0xffc464,  25, &s_food_bar},
+        {"心情",     0xbb9bff,  90, &s_mood_bar},
+#else
+        {"Health",  0xff7186, 100, NULL},
+        {"Stamina", 0x71d9ab,  80, NULL},
+        {"Food",    0xffc464,  25, &s_food_bar},
+        {"Mood",    0xbb9bff,  90, &s_mood_bar},
+#endif
+    };
+
+    lv_obj_t *panel = lv_obj_create(tile);
+    lv_obj_remove_style_all(panel);
+    lv_obj_remove_flag(panel, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(panel, 268, 76);
+    lv_obj_align(panel, LV_ALIGN_TOP_MID, 0, 57);
+    muse_theme_set_style_bg_color(panel, lv_color_hex(0x201a35), 0);
+    lv_obj_set_style_bg_opa(panel, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(panel, 14, 0);
+
+    for (unsigned i = 0; i < sizeof(attributes) / sizeof(attributes[0]); i++) {
+        int x = 14 + (i % 2) * 128;
+        int y = 8 + (i / 2) * 33;
+        lv_obj_t *label = make_label(panel, caption_font(), COLOR_LIT);
+        lv_label_set_text_static(label, attributes[i].label);
+        lv_obj_remove_flag(label, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_pos(label, x, y);
+
+        lv_obj_t *bar = lv_bar_create(panel);
+        lv_obj_remove_style_all(bar);
+        lv_obj_remove_flag(bar, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_size(bar, 112, 7);
+        lv_obj_set_pos(bar, x, y + 20);
+        lv_bar_set_range(bar, 0, 100);
+        muse_theme_set_style_bg_color(bar, lv_color_hex(0x443b59), LV_PART_MAIN);
+        muse_theme_set_style_bg_color(bar, lv_color_hex(attributes[i].color), LV_PART_INDICATOR);
+        lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, LV_PART_MAIN);
+        lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, LV_PART_INDICATOR);
+        lv_obj_set_style_radius(bar, LV_RADIUS_CIRCLE, LV_PART_MAIN);
+        lv_obj_set_style_radius(bar, LV_RADIUS_CIRCLE, LV_PART_INDICATOR);
+        lv_bar_set_value(bar, attributes[i].value, LV_ANIM_OFF);
+        if (attributes[i].bar_out) *attributes[i].bar_out = bar;
+    }
+}
 #endif
 
 static void build_screen(void)
@@ -1769,8 +1987,25 @@ static void build_screen(void)
             muse_pixel_render_classic(&initial, s_classic_pixels, CLASSIC_SCALE, &x1, &y1, &x2, &y2);
             s_classic_image = lv_image_create(s_classic_tile);
             lv_image_set_src(s_classic_image, &s_classic_src);
-            lv_obj_center(s_classic_image);
+            lv_obj_align(s_classic_image, LV_ALIGN_CENTER, 0, 22);
+            lv_obj_add_flag(s_classic_image, LV_OBJ_FLAG_CLICKABLE);
+            lv_obj_add_event_cb(s_classic_image, on_canvas_clicked, LV_EVENT_CLICKED, NULL);
+            lv_obj_add_event_cb(s_classic_image, on_volume_swipe, LV_EVENT_ALL, NULL);
         }
+        lv_obj_add_flag(s_classic_tile, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(s_classic_tile, on_canvas_clicked, LV_EVENT_CLICKED, NULL);
+        lv_obj_add_event_cb(s_classic_tile, on_volume_swipe, LV_EVENT_ALL, NULL);
+        build_classic_attributes(s_classic_tile);
+        build_button_icons(s_classic_tile, &s_classic_mic, NULL);
+        build_feed_button(s_classic_tile);
+        build_speaker(s_classic_tile, GARDEN_CONTROL_R, 0,
+                      &s_classic_speaker, &s_classic_speaker_icon);
+        s_classic_caption = make_label(s_classic_tile, caption_font(), COLOR_CAPTION);
+        lv_obj_set_size(s_classic_caption, 244, 38);
+        lv_obj_align(s_classic_caption, LV_ALIGN_BOTTOM_MID, 0, -56);
+        lv_label_set_long_mode(s_classic_caption, LV_LABEL_LONG_DOT);
+        lv_obj_remove_flag(s_classic_caption, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_flag(s_classic_caption, LV_OBJ_FLAG_HIDDEN);
 #endif
         lv_tileview_set_tile(s_tv, s_face, LV_ANIM_OFF);
         lv_obj_add_event_cb(s_tv, tile_changed_cb, LV_EVENT_VALUE_CHANGED, NULL);
@@ -1851,7 +2086,10 @@ static void build_screen(void)
         /* The canvas's black corners reach the bezel; keep the ring on top. */
         lv_obj_move_foreground(s_ring);
     }
-    build_button_icons(face);
+    build_button_icons(face, &s_mic_icon, &s_aux_icon);
+#if CONFIG_MUSE_GARDEN
+    build_feed_button(face);
+#endif
 
     /* Status line: connectivity icons + power. */
     lv_obj_t *status = lv_obj_create(face);
@@ -1977,7 +2215,7 @@ static void build_screen(void)
             muse_state_set_latin_page(w / lv_font_get_glyph_width(&muse_font_latin_16, 'M', ' '), lines);
 #endif
             if (muse_board->touch) {
-                build_speaker(face, s_w / 2 - 96, s_h / 2 - 75);   /* in the bottom strip, left of the key hints */
+                build_speaker(face, s_w / 2 - 96, s_h / 2 - 75, &s_speaker, &s_speaker_icon);   /* in the bottom strip, left of the key hints */
             }
         }
 
@@ -2018,6 +2256,9 @@ static void on_cover_event(lv_event_t *e)
         /* Wake on touch; keep the (now clear) cover until release so the tap
          * doesn't land on whatever is underneath. */
         muse_state_set_asleep(false);
+#if CONFIG_MUSE_GARDEN
+        if (s_frame_timer) lv_timer_ready(s_frame_timer);
+#endif
         lv_obj_set_style_bg_opa(s_cover, LV_OPA_TRANSP, 0);
     } else if (!muse_state_asleep()) {
         lv_obj_add_flag(s_cover, LV_OBJ_FLAG_HIDDEN);
@@ -2339,6 +2580,9 @@ static bool update_sleep(void)
     bool asleep = muse_state_asleep();
     if (asleep && !s_dark) {
         muse_menu_close();
+#if CONFIG_MUSE_GARDEN
+        finish_avatar_input();
+#endif
 #if CONFIG_MUSE_LATEST_REPLY
         if (s_tv) lv_tileview_set_tile(s_tv, s_face, LV_ANIM_OFF);
 #endif
@@ -2537,6 +2781,15 @@ static void update_chrome(float now)
      * While a reply's layout is up it decides; that's only ever paired. A
      * microphone without a speaker (mic_init) still talks. */
     bool mic = paired && (muse_board->audio_init || muse_board->mic_init);
+#if CONFIG_MUSE_GARDEN
+    if (s_classic_mic && mic == lv_obj_has_flag(s_classic_mic, LV_OBJ_FLAG_HIDDEN)) {
+        lv_obj_set_flag(s_classic_mic, LV_OBJ_FLAG_HIDDEN, !mic);
+    }
+    bool show_classic_speaker = paired && muse_board->audio_init;
+    if (s_classic_speaker && show_classic_speaker == lv_obj_has_flag(s_classic_speaker, LV_OBJ_FLAG_HIDDEN)) {
+        lv_obj_set_flag(s_classic_speaker, LV_OBJ_FLAG_HIDDEN, !show_classic_speaker);
+    }
+#endif
     if (s_mic_icon && !muse_board->rim_controls && s_answer < 0 && mic == lv_obj_has_flag(s_mic_icon, LV_OBJ_FLAG_HIDDEN)) {
         lv_obj_set_flag(s_mic_icon, LV_OBJ_FLAG_HIDDEN, !mic);
     }
@@ -2897,6 +3150,60 @@ void muse_ui_request_snapshot(void)
 __attribute__((weak)) void muse_pixel_set_background(uint32_t rgb) {(void)rgb;}
 __attribute__((weak)) void muse_pixel_interact(unsigned action, float now) {(void)action; (void)now;}
 
+#if CONFIG_MUSE_GARDEN
+static void update_classic_voice(muse_mode_t mode)
+{
+    bool listening = mode == MUSE_MODE_LISTENING;
+    static bool last_listening;
+    if (listening != last_listening) {
+        color_mic(s_classic_mic, listening ? muse_pixel_accent(mode) : COLOR_DIM);
+        last_listening = listening;
+    }
+    bool show = mode != MUSE_MODE_IDLE && mode != MUSE_MODE_BOOT && mode != MUSE_MODE_OFF;
+    if (show) {
+        char caption[MUSE_CAPTION_MAX];
+        if (muse_state_caption(caption, sizeof(caption), &s_classic_caption_version)) {
+            lv_label_set_text(s_classic_caption, caption);
+        }
+    }
+    if (show == lv_obj_has_flag(s_classic_caption, LV_OBJ_FLAG_HIDDEN)) {
+        lv_obj_set_flag(s_classic_caption, LV_OBJ_FLAG_HIDDEN, !show);
+    }
+}
+
+static bool garden_frame_due(int64_t now, int64_t last, bool interactive)
+{
+    return interactive || !last || now - last >= GARDEN_IDLE_MIN_FRAME_US;
+}
+
+static void profile_garden_frames(int64_t now, bool classic, bool rendered, unsigned work_us)
+{
+    static int64_t start, last;
+    static bool classic_page;
+    static unsigned frames, skipped, total_us, peak_us, over_budget;
+    if (!start || classic != classic_page || now - last > 1000000) {
+        start = now;
+        classic_page = classic;
+        frames = skipped = total_us = peak_us = over_budget = 0;
+    }
+    last = now;
+    if (rendered) {
+        frames++;
+        total_us += work_us;
+        if (work_us > peak_us) peak_us = work_us;
+        if (work_us > muse_board->frame_ms * 1000u) over_budget++;
+    } else {
+        skipped++;
+    }
+    if (now - start >= 10000000) {
+        ESP_LOGI(TAG, "render page=%s window_ms=%u frames=%u skipped=%u avg_us=%u peak_us=%u over_budget=%u",
+                 classic ? "classic" : "forest", (unsigned)((now - start) / 1000),
+                 frames, skipped, frames ? total_us / frames : 0, peak_us, over_budget);
+        start = 0;
+    }
+}
+#endif
+
 static void frame_tick(lv_timer_t *timer)
 {
 #if CONFIG_MUSE_AVATAR_SYNC && CONFIG_MUSE_UI_THEME
@@ -2907,6 +3214,9 @@ static void frame_tick(lv_timer_t *timer)
         muse_pixel_set_background(muse_theme_background());
         s_cells_valid = false;
         if (s_canvas) lv_obj_invalidate(s_canvas);
+#if CONFIG_MUSE_GARDEN
+        s_last_avatar_frame_us = 0;
+#endif
     }
 #endif
 #if LV_USE_SNAPSHOT
@@ -2928,13 +3238,23 @@ static void frame_tick(lv_timer_t *timer)
     image_sync();
     float mode_t;
     muse_mode_t mode = muse_state_mode(&mode_t);
-    float now = (float)esp_timer_get_time() / 1e6f;
+    int64_t tick_us = esp_timer_get_time();
+    float now = (float)tick_us / 1e6f;
+#if CONFIG_MUSE_GARDEN
+    if (s_mic_indev && lv_indev_get_state(s_mic_indev) == LV_INDEV_STATE_RELEASED) {
+        release_touch_mic();
+    }
+    update_meal(mode, now);
+#endif
 
     if (mode != s_last_mode) {
         if (muse_voice_in_call()) s_level = 0;   /* do not smooth speaker energy into the mic meter */
         if (mode == MUSE_MODE_LISTENING) {
             image_hide_locked();
-            muse_ui_show_face();
+#if CONFIG_MUSE_GARDEN
+            if (!s_classic_active)
+#endif
+                muse_ui_show_face();
         }
 #if CONFIG_MUSE_VOICE_NOTE_TOGGLE
         s_note_listening = mode == MUSE_MODE_LISTENING;
@@ -2942,7 +3262,19 @@ static void frame_tick(lv_timer_t *timer)
 #endif
         s_last_mode = mode;
     }
-    if (update_sleep()) {
+#if CONFIG_MUSE_GARDEN
+    bool was_dark = s_dark;
+#endif
+    bool sleeping = update_sleep();
+#if CONFIG_MUSE_GARDEN
+    if (sleeping != was_dark) {
+        unsigned period = sleeping ? GARDEN_SLEEP_FRAME_MS : muse_board->frame_ms;
+        lv_timer_set_period(timer, period);
+        s_last_avatar_frame_us = 0;
+        ESP_LOGI(TAG, "UI timer %u ms (%s)", period, sleeping ? "sleep" : "awake");
+    }
+#endif
+    if (sleeping) {
         return;
     }
 #if CONFIG_MUSE_REPLY_NOTIFY
@@ -3004,8 +3336,24 @@ static void frame_tick(lv_timer_t *timer)
         .level = s_level,
         .happy = muse_state_happiness(),
         .working = muse_voice_call_view() == MUSE_VOICE_VIEW_WORKING ? 1.0f : 0,
+#if CONFIG_MUSE_GARDEN
+        .food = s_meal,
+        .eat_t = now - s_meal_start,
+#endif
     };
 #if CONFIG_MUSE_GARDEN
+    bool interactive = mode != MUSE_MODE_IDLE || pose.happy > .1f ||
+                       s_meal != MUSE_FOOD_NONE || tick_us < s_motion_fast_until_us;
+    if (classic) {
+        update_classic_voice(mode);
+    }
+    if (!garden_frame_due(tick_us, s_last_avatar_frame_us, interactive)) {
+        if (!classic) update_status(mode, now);
+        profile_garden_frames(tick_us, classic, false, 0);
+        return;
+    }
+    s_last_avatar_frame_us = tick_us;
+    int64_t render_started = esp_timer_get_time();
     if (classic) {
         lv_area_t dirty;
         if (muse_pixel_render_classic(&pose, s_classic_pixels, CLASSIC_SCALE,
@@ -3015,6 +3363,7 @@ static void frame_tick(lv_timer_t *timer)
             lv_area_move(&dirty, at.x1, at.y1);
             lv_obj_invalidate_area(s_classic_image, &dirty);
         }
+        profile_garden_frames(tick_us, true, true, (unsigned)(esp_timer_get_time() - render_started));
         return;
     }
 #endif
@@ -3070,6 +3419,9 @@ static void frame_tick(lv_timer_t *timer)
         s_last_epaper_pose = mode;
     }
 
+#if CONFIG_MUSE_GARDEN
+    profile_garden_frames(tick_us, false, true, (unsigned)(esp_timer_get_time() - render_started));
+#endif
     update_status(mode, now);
 }
 
@@ -3137,7 +3489,11 @@ esp_err_t muse_ui_start(void)
         muse_menu_build(lv_screen_active(), s_w, s_h);
     }
     build_overlays();
+#if CONFIG_MUSE_GARDEN
+    s_frame_timer = lv_timer_create(frame_tick, muse_board->frame_ms, NULL);
+#else
     lv_timer_create(frame_tick, muse_board->frame_ms, NULL);
+#endif
 #if CONFIG_MUSE_MIRROR
     lv_indev_t *mirror_pointer = muse_mirror_start(disp);
     if (mirror_pointer) lv_indev_add_event_cb(mirror_pointer, on_any_press, LV_EVENT_PRESSED, NULL);

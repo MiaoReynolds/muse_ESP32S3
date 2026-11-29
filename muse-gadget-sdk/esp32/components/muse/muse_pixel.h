@@ -31,6 +31,27 @@
 
 #define MUSE_PX_W 64
 #define MUSE_PX_H 64
+#define MUSE_MEAL_DURATION 1.55f
+#define MUSE_MEAL_BITES 4
+
+static inline float muse_meal_bite_phase(float elapsed)
+{
+    return elapsed > .24f ? (elapsed - .24f) / .25f : 0;
+}
+
+static inline unsigned muse_meal_bites(float elapsed)
+{
+    unsigned bites = (unsigned)(muse_meal_bite_phase(elapsed) + .45f);
+    return bites < MUSE_MEAL_BITES ? bites : MUSE_MEAL_BITES;
+}
+
+typedef enum {
+    MUSE_FOOD_NONE,
+    MUSE_FOOD_BURGER,
+    MUSE_FOOD_DRUMSTICK,
+    MUSE_FOOD_PIZZA,
+    MUSE_FOOD_COUNT,
+} muse_food_t;
 
 typedef struct {
     muse_mode_t mode;
@@ -40,6 +61,8 @@ typedef struct {
     float happy;     /* 0..1 pet reaction */
     float working;   /* 0 or 1 in THINKING: a call's Muse is busy on work it was asked
                       * for, nothing playing. A renderer that ignores it shows THINKING. */
+    muse_food_t food; /* garden-only eating animation */
+    float eat_t;      /* seconds since the meal began */
 } muse_pose_t;
 
 /* Accent colour of a mode (for the surrounding UI), as 0xRRGGBB. */

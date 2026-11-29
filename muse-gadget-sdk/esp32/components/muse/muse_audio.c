@@ -486,6 +486,35 @@ void muse_audio_chirp(int rising)
     muse_audio_write(buf, N);
 }
 
+#if CONFIG_MUSE_GARDEN
+void muse_audio_crunch(void)
+{
+    enum { GRAIN = 360, SECOND_START = 460, TOTAL = 4 * MUSE_AUDIO_CHUNK };
+    static int16_t buf[MUSE_AUDIO_CHUNK];
+    static uint32_t random = 0x8c172bed;
+    int fast = 0, slow = 0;
+    /* Two dry cracks with soft attacks and a short, irregular decay. */
+    for (int start = 0; start < TOTAL; start += MUSE_AUDIO_CHUNK) {
+        for (int i = 0; i < MUSE_AUDIO_CHUNK; i++) {
+            int n = start + i;
+            int age = n < SECOND_START ? n : n - SECOND_START;
+            int left = age < GRAIN ? GRAIN - age : 0;
+            int attack = age < 30 ? age : 30;
+            int gain = left * left * attack / (GRAIN * 30);
+            if (n >= SECOND_START) gain = gain * 2 / 3;
+            random ^= random << 13;
+            random ^= random >> 17;
+            random ^= random << 5;
+            int noise = (int)(random >> 16) - 32768;
+            fast += (noise - fast) / 3;
+            slow += (noise - slow) / 13;
+            buf[i] = (int16_t)((fast - slow) * gain / 760);
+        }
+        if (muse_audio_write(buf, MUSE_AUDIO_CHUNK) != ESP_OK) break;
+    }
+}
+#endif
+
 #if CONFIG_MUSE_REPLY_NOTIFY
 void muse_audio_notify(void)
 {

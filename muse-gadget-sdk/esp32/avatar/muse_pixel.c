@@ -50,6 +50,7 @@ enum {
     C_WHITE,
 #if MUSE_GARDEN_ENABLED
     C_GRASS, C_GRASS_LIGHT, C_GRASS_DARK, C_EARTH, C_PATH, C_PETAL, C_POND,
+    C_FOOD_CRUST, C_FOOD_BUN, C_FOOD_CHEESE, C_FOOD_RED, C_FOOD_BONE,
 #endif
     C_COUNT,
 };
@@ -107,6 +108,11 @@ static const uint32_t FIXED[C_COUNT] = {
     [C_PATH] = 0xe9ca85,
     [C_PETAL] = 0xff8fca,
     [C_POND] = 0x45c1d5,
+    [C_FOOD_CRUST] = 0x873e26,
+    [C_FOOD_BUN] = 0xe89344,
+    [C_FOOD_CHEESE] = 0xffd15d,
+    [C_FOOD_RED] = 0xd34b38,
+    [C_FOOD_BONE] = 0xffefd5,
 #endif
 };
 
@@ -130,6 +136,7 @@ static uint8_t s_mask[W * H];
 static uint8_t s_meadow[GARDEN_W * GARDEN_H], s_garden_scene[GARDEN_W * GARDEN_H];
 static uint8_t s_garden_actor[W * H];
 static bool s_meadow_ready;
+static int s_garden_mouth_x, s_garden_mouth_y;
 static unsigned s_garden_action;
 static float s_garden_action_start = -10;
 void muse_pixel_interact(unsigned action, float now)
@@ -995,6 +1002,53 @@ static void garden_px(int x, int y, uint8_t color)
         s_garden_scene[y * GARDEN_W + x] = color;
 }
 
+static void draw_meal(const muse_pose_t *pose, int mouth_x, int mouth_y,
+                      void (*put)(int, int, uint8_t))
+{
+    enum { WIDTH = 11, HEIGHT = 8 };
+    static const char sprites[MUSE_FOOD_COUNT - 1][HEIGHT][WIDTH + 1] = {
+        { "...11111...", "..1225221..", ".122252221.", "12222222221",
+          "66666666666", "44333433344", "11111111111", ".122222221." },
+        { "..111......", ".12221.....", "1222521....", "12222221...",
+          ".122222155.", "..122211555", "...111..55.", "..........." },
+        { "....111111.", "..112222221", "11233343321", "1234333331.",
+          "..1333431..", "...13331...", "....131....", ".....1....." },
+    };
+    static const uint8_t colors[] = {
+        C_FOOD_CRUST, C_FOOD_BUN, C_FOOD_CHEESE, C_FOOD_RED, C_FOOD_BONE, C_GRASS_LIGHT,
+    };
+    float phase = muse_meal_bite_phase(pose->eat_t);
+    int bites = muse_meal_bites(pose->eat_t);
+    int eaten = bites * 3;
+    if (eaten < WIDTH) {
+        int reach = (int)(7 * clampf(1 - pose->eat_t / .24f, 0, 1));
+        int x = mouth_x + 3 + reach;
+        int y = mouth_y - 2 + reach / 2 + (int)(2 * fabsf(sinf(phase * TAU)));
+        const char (*sprite)[WIDTH + 1] = sprites[pose->food - 1];
+        /* The leading edge disappears at each bite and the paws pull the rest in. */
+        for (int row = 0; row < HEIGHT; row++) {
+            for (int col = eaten; col < WIDTH; col++) {
+                char pixel = sprite[row][col];
+                if (pixel != '.') put(x + col - eaten, y + row, colors[pixel - '1']);
+            }
+        }
+        int paw = x + WIDTH - eaten - 2;
+        put(paw, y + HEIGHT - 1, C_OUT2);
+        put(paw + 1, y + HEIGHT - 1, C_BH);
+        put(paw + 2, y + HEIGHT - 1, C_BM);
+        put(paw + 1, y + HEIGHT, C_OUT2);
+    }
+    if (bites > 0) {
+        float since_bite = phase + .45f - bites;
+        if (since_bite < .65f) {
+            int spread = (int)(since_bite * 9);
+            put(mouth_x - 3 - spread, mouth_y + spread, C_FOOD_BUN);
+            put(mouth_x + 3 + spread, mouth_y - 3 + spread, C_FOOD_CHEESE);
+            put(mouth_x + spread, mouth_y + 4 + spread, C_FOOD_CRUST);
+        }
+    }
+}
+
 static void garden_patch(const muse_env_patch_t *patch, unsigned phase)
 {
     unsigned area = patch->w * patch->h;
@@ -1041,6 +1095,11 @@ static void garden_compose(const muse_pose_t *p)
             (c >= C_G0 && c <= C_G3) || c == C_SHADOW) continue;
         garden_px(ox + x + (int)(lean * (22-y) / 7), oy + y, c);
     }
+    if (idle && p->food > MUSE_FOOD_NONE && p->food < MUSE_FOOD_COUNT) {
+        int y = s_garden_mouth_y * actor_size / H;
+        int x = s_garden_mouth_x * actor_size / W;
+        draw_meal(p, ox + x + (int)(lean * (22-y) / 7), oy + y, garden_px);
+    }
     /* A tiny butterfly is the only independently moving decoration. */
     int bx = 62 + (int)(sinf(p->t * .45f) * 26);
     int by = 28 + (int)(sinf(p->t * .8f) * 6);
@@ -1051,8 +1110,11 @@ static void garden_compose(const muse_pose_t *p)
 }
 #endif
 
-static void render_actor(const muse_pose_t *p)
+static void render_actor(const muse_pose_t *p, bool classic)
 {
+#if !MUSE_GARDEN_ENABLED
+    (void)classic;
+#endif
     static muse_speaking_t speech;
     static bool s_luts;
     if (!s_luts) {
@@ -1066,6 +1128,11 @@ static void render_actor(const muse_pose_t *p)
     /* Powering down: the avatar waves, then nods off as the glow fades. */
     float fade = mode == MUSE_MODE_OFF ? clampf(1.0f - p->mode_t / 1.3f, 0, 1) : 1.0f;
     float happy = p->happy;
+#if MUSE_GARDEN_ENABLED
+    bool eating = mode == MUSE_MODE_IDLE && p->food > MUSE_FOOD_NONE && p->food < MUSE_FOOD_COUNT;
+    float chewing = eating ? muse_meal_bite_phase(p->eat_t) : 0;
+    if (eating) happy = 0;
+#endif
     float level = p->level;
     float t = p->t;
     bool working = mode == MUSE_MODE_THINKING && p->working > 0.5f;
@@ -1105,6 +1172,17 @@ static void render_actor(const muse_pose_t *p)
     if (happy > 0) {
         hop = fabsf(sinf(t * 9.0f)) * 3.0f * happy;
     }
+#if MUSE_GARDEN_ENABLED
+    float reaction = p->t - s_garden_action_start;
+    if (classic && mode == MUSE_MODE_IDLE && reaction >= 0 && reaction < 1.2f) {
+        if (s_garden_action == 2) hop += 7 * fabsf(sinf(reaction * TAU / .6f));
+        if (s_garden_action == 3) lean += 6 * sinf(reaction * TAU / .4f) * (1 - reaction / 1.2f);
+    }
+    if (eating && chewing < 3.55f) {
+        bob += 1.6f * sinf(chewing * TAU);
+        lean += 1.2f * sinf(chewing * TAU);
+    }
+#endif
 
     /* Boot: the avatar pops up from a squash, then opens their eyes. */
     float boot = mode == MUSE_MODE_BOOT ? clampf(p->mode_t / 1.4f, 0, 1) : 1.0f;
@@ -1273,6 +1351,14 @@ static void render_actor(const muse_pose_t *p)
         style = EYES_HAPPY;
         mouth = MOUTH_GRIN;
     }
+#if MUSE_GARDEN_ENABLED
+    if (eating) {
+        style = chewing < 3.55f ? EYES_WIDE : EYES_HAPPY;
+        mouth = chewing < 3.55f && cosf(chewing * TAU) > -.25f ? MOUTH_O : MOUTH_GRIN;
+        s_garden_mouth_x = iround(j.fx);
+        s_garden_mouth_y = iround(eye_y + 3);
+    }
+#endif
 
     float gaze_x = s_eyes.gx;
     if (mode == MUSE_MODE_SPEAKING) gaze_x = clampf(gaze_x + speech.gaze, -1, 1);
@@ -1302,6 +1388,9 @@ static void render_actor(const muse_pose_t *p)
     draw_blush(iround(j.fx + j.fa * 0.72f), iround(eye_y + 2), blush);
 
     draw_mouth(iround(j.fx), iround(eye_y + 3), mouth, mouth_open);
+#if MUSE_GARDEN_ENABLED
+    if (classic && eating) draw_meal(p, s_garden_mouth_x, s_garden_mouth_y, px);
+#endif
 
     /* ---- foreground ---- */
     draw_sparkles(p, j.cx, j.cy, true, spk_speed, spk_count);
@@ -1326,7 +1415,7 @@ static void render_actor(const muse_pose_t *p)
 
 void muse_pixel_render(const muse_pose_t *p)
 {
-    render_actor(p);
+    render_actor(p, false);
 #if MUSE_GARDEN_ENABLED
     memcpy(s_garden_actor, s_fb, sizeof(s_fb));
     garden_compose(p);
@@ -1338,7 +1427,7 @@ void muse_pixel_render(const muse_pose_t *p)
 bool muse_pixel_render_classic(const muse_pose_t *pose, uint16_t *pixels, int scale,
                                int32_t *left, int32_t *top, int32_t *right, int32_t *bottom)
 {
-    render_actor(pose);
+    render_actor(pose, true);
     int stride = W * scale;
     *left = stride;
     *top = H * scale;

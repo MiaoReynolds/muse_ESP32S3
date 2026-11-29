@@ -7,5 +7,5 @@ struct muse_local_tts_result_t {
     uint8_t *audio;
     size_t size;
 };
-bool muse_local_tts_submit(uint32_t id, const char *text);
+bool muse_local_tts_submit(uint32_t id, const char *text, int64_t deadline_us);
 bool muse_local_tts_poll(muse_local_tts_result_t *result);

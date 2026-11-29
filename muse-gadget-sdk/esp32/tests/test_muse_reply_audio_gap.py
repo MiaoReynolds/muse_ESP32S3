@@ -24,6 +24,74 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class ReplyAudioGap(unittest.TestCase):
+    def test_local_tts_discards_late_results(self):
+        source = (ROOT / 'components/muse/muse_chat_session.cpp').read_text()
+        start = source.index('static void local_tts_failed(')
+        production = source[start:source.index('\n#endif', start)]
+        code = r'''
+#include <assert.h>
+#include <cstdlib>
+#include "muse_local_tts.h"
+#define ESP_LOGW(...) ((void)0)
+enum { TTS_ACTIVE, TTS_FINISHED, MP3_BUF=512 };
+struct msg_t { int pcm_start, pcm_end, tts; };
+static struct { int tts_msg; bool mp3_ended; msg_t msgs[1]; } s_turn;
+static int64_t s_local_tts_deadline, now;
+static uint32_t s_local_tts_id;
+static bool s_local_tts_waiting, s_local_tts_unavailable;
+static size_t accepted;
+static muse_local_tts_result_t queued;
+static int64_t now_us(){return now;}
+bool muse_local_tts_poll(muse_local_tts_result_t *result){
+    if (!queued.id) return false;
+    *result=queued;
+    queued={};
+    return true;
+}
+static void tts_data(const uint8_t *,size_t size){accepted+=size;}
+''' + production + r'''
+static void begin(uint32_t id) {
+    s_local_tts_id=id;
+    s_local_tts_deadline=15000000;
+    now=0;
+    s_local_tts_waiting=true;
+    s_local_tts_unavailable=false;
+    s_turn={0,false,{{320,0,TTS_ACTIVE}}};
+}
+int main(){
+    begin(1);
+    now=14999999;
+    poll_local_tts();
+    assert(s_local_tts_waiting && s_turn.tts_msg==0);
+    now++;
+    queued={1,static_cast<uint8_t *>(malloc(4)),4};
+    poll_local_tts();
+    assert(!queued.id && !accepted && !s_local_tts_waiting && s_local_tts_unavailable);
+    assert(s_turn.tts_msg==-1 && s_turn.msgs[0].tts==TTS_FINISHED);
+    assert(s_turn.msgs[0].pcm_end==320);
+    begin(2);
+    queued={1,static_cast<uint8_t *>(malloc(4)),4};
+    poll_local_tts();
+    assert(!accepted && s_local_tts_waiting);
+    queued={2,static_cast<uint8_t *>(malloc(4)),4};
+    poll_local_tts();
+    assert(accepted==4 && s_turn.mp3_ended && !s_local_tts_waiting);
+    begin(3);
+    queued={3,nullptr,0};
+    poll_local_tts();
+    assert(s_local_tts_unavailable && s_turn.tts_msg==-1);
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            (path / 'tts.cpp').write_text(code)
+            subprocess.run([
+                os.environ.get('CXX', 'c++'), '-std=c++17', '-fsanitize=address,undefined',
+                '-I', str(ROOT / 'components/muse'), str(path / 'tts.cpp'),
+                '-o', str(path / 'tts'),
+            ], check=True)
+            subprocess.run([str(path / 'tts')], check=True)
+
     def test_reply_loop(self):
         source = (ROOT / 'components/muse/muse_voice.c').read_text()
         start = source.index('static bool hatch_reply(')
@@ -49,9 +117,11 @@ class ReplyAudioGap(unittest.TestCase):
 #define pdMS_TO_TICKS(ms) (ms)
 #define ESP_LOGI(...) ((void)0)
 #define ESP_LOGW(...) ((void)0)
+#define ESP_OK 0
+typedef int esp_err_t;
 static atomic_bool s_reply_waiting;
 static bool muse_voice_reply_waiting(void) { return atomic_load(&s_reply_waiting); }
-static int step, scenario, captions, silence_writes;
+static int step, scenario, captions, silence_writes, writes;
 static int64_t now;
 static float progress;
 static muse_mode_t mode;
@@ -91,7 +161,7 @@ size_t muse_hatch_turn_read(int16_t *buf,size_t frames,int wait_ms) {
         assert(atomic_load(&s_reply_waiting));
         assert(mode==MUSE_MODE_SPEAKING && progress==.99f);
     } else if (step==4) {
-        assert(!atomic_load(&s_reply_waiting)); /* new audio resumes animation */
+        assert(atomic_load(&s_reply_waiting)==(scenario==3)); /* a working speaker resumes animation */
         assert(progress==.99f); /* still forward-only across messages */
     }
     int current=step++;
@@ -102,10 +172,13 @@ size_t muse_hatch_turn_read(int16_t *buf,size_t frames,int wait_ms) {
     return 0;
 }
 static float muse_audio_level(const int16_t *buf,size_t n) { (void)buf; (void)n; return 0; }
-static void muse_audio_write(const int16_t *buf,size_t n) {
+static esp_err_t muse_audio_write(const int16_t *buf,size_t n) {
     (void)buf; (void)n;
+    writes++;
     if (step!=1 && step!=4) silence_writes++;
+    if (scenario==3) return -1;
     now+=20000;
+    return ESP_OK;
 }
 float muse_turn_progress(size_t played,int *message) {
     *message=played>320 ? 1 : 0;
@@ -122,8 +195,8 @@ int main(void) {
     assert(pose_mode(MUSE_MODE_THINKING)==MUSE_MODE_THINKING);
     atomic_store(&s_reply_waiting,false);
     assert(pose_mode(MUSE_MODE_SPEAKING)==MUSE_MODE_SPEAKING);
-    for (scenario=0;scenario<3;scenario++) {
-        step=0; now=1000000; progress=0; captions=0; silence_writes=0;
+    for (scenario=0;scenario<4;scenario++) {
+        step=0; now=1000000; progress=0; captions=0; silence_writes=0; writes=0;
         bool delivered=false;
         bool interrupted=hatch_reply(&delivered,"SENDING VOICE NOTE");
         assert(interrupted==(scenario==1));
@@ -131,6 +204,7 @@ int main(void) {
         assert(silence_writes>=2 && captions>0);
         if (scenario==0) assert(delivered && progress==1);
         else assert(progress==0);
+        if (scenario==3) assert(delivered && writes==3);
     }
 }
 '''

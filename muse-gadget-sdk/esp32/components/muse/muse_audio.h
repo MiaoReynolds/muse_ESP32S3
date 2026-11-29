@@ -60,5 +60,7 @@ float muse_audio_level(const int16_t *mono, size_t frames);
 
 /* Short UI chirp: rising for "go", falling for "done". */
 void muse_audio_chirp(int rising);
+/* Short textured bite, played by the voice task. */
+void muse_audio_crunch(void);
 /* Two-note "ping" for a reply that just arrived. */
 void muse_audio_notify(void);

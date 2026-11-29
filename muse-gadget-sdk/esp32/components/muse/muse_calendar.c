@@ -1,9 +1,12 @@
 #include "muse_calendar.h"
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/portmacro.h"
 #include "esp_timer.h"
+#include "esp_heap_caps.h"
+#include "esp_log.h"
 #include "nvs.h"
 #include "muse_text.h"
 #include "muse_calendar_items.h"
@@ -18,44 +21,73 @@
 #define COLOR_ACCENT 0xa77dff
 
 #define CAL_CAP 4096
+#define CARD_PITCH 86
 static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
-static char s_text[CAL_CAP], s_display[CAL_CAP];
-static unsigned s_revision, s_shown;
+static muse_calendar_items_t s_agenda, s_items;
+static unsigned s_revision, s_shown, s_agenda_revision, s_shown_agenda;
+static bool s_agenda_valid, s_cache_dirty;
 static bool s_failed, s_loading, s_visible;
 static int64_t s_started, s_last_refresh;
-static time_t s_updated;
 static lv_obj_t *s_tile, *s_scroll, *s_status;
 static bool s_cards_rendered;
 static bool s_curve_pending;
-static muse_calendar_items_t s_items;
 static const lv_font_t *(*s_font)(const char *);
+
+static bool plausible_today(const char *day, time_t now)
+{
+    if (now < 1700000000) return true;  /* SNTP has not set the clock yet. */
+    /* The calendar's civil day can be on either side of the UTC date. */
+    time_t earlier = now - 86400, later = now + 86400;
+    struct tm utc;
+    char first[11], last[11];
+    if (!gmtime_r(&earlier, &utc) || !strftime(first, sizeof(first), "%Y-%m-%d", &utc) ||
+        !gmtime_r(&later, &utc) || !strftime(last, sizeof(last), "%Y-%m-%d", &utc)) return true;
+    return strcmp(day, first) >= 0 && strcmp(day, last) <= 0;
+}
 
 /* Only the session task writes NVS. UI reads a bounded snapshot under the lock. */
 void muse_calendar_result(const char *text)
 {
-    bool ok = text && text[0];
+    /* Successful replies come only from the session task. The UI can report
+     * a failed submission with NULL and never touches the parser workspace. */
+    static muse_calendar_items_t candidate;
     time_t updated = time(NULL);
+    bool ok = text && strnlen(text, CAL_CAP) < CAL_CAP &&
+              muse_calendar_parse_update(text, &candidate) && plausible_today(candidate.day, updated);
+    bool cached_plausible = ok && plausible_today(s_agenda.day, updated);
+    bool store = false;
     portENTER_CRITICAL(&s_lock);
     if (ok) {
-        size_t n = strnlen(text, sizeof(s_text) - 1);
-        /* The first excluded byte tells us whether the cut splits UTF-8. */
-        while (n && ((unsigned char)text[n] & 0xc0) == 0x80) n--;
-        memcpy(s_text, text, n);
-        s_text[n] = 0;
-        s_updated = updated;
+        if (s_agenda_valid && !strcmp(candidate.timezone, s_agenda.timezone) &&
+            cached_plausible && strcmp(candidate.day, s_agenda.day) < 0) {
+            ok = false;
+        } else if (!s_agenda_valid || strcmp(candidate.day, s_agenda.day) ||
+                   strcmp(candidate.timezone, s_agenda.timezone) ||
+                   !muse_calendar_same_cards(&s_agenda, &candidate)) {
+            s_agenda = candidate;
+            s_agenda_valid = true;
+            s_agenda_revision++;
+            s_cache_dirty = true;
+        }
+        store = ok && s_cache_dirty;
     }
     s_failed = !ok;
     s_loading = false;
     s_revision++;
     portEXIT_CRITICAL(&s_lock);
-    if (ok) {
+    if (store) {
         nvs_handle_t h;
-        if (nvs_open("muse_calendar", NVS_READWRITE, &h) == ESP_OK) {
-            nvs_set_str(h, "today_agenda", s_text);
-            nvs_set_i64(h, "updated", (int64_t)updated);
-            nvs_commit(h);
+        esp_err_t err = nvs_open("muse_calendar", NVS_READWRITE, &h);
+        if (err == ESP_OK) {
+            err = nvs_set_str(h, "today_agenda", text);
+            if (err == ESP_OK) {
+                nvs_set_i64(h, "updated", (int64_t)updated);  /* boot refresh hint */
+                err = nvs_commit(h);
+            }
             nvs_close(h);
         }
+        s_cache_dirty = err != ESP_OK;
+        if (err != ESP_OK) ESP_LOGW("muse_calendar", "cache write failed: %s", esp_err_to_name(err));
     }
 }
 
@@ -93,7 +125,7 @@ static void curve_cards(void)
     for (uint32_t i = 0; i < count; i++) {
         lv_obj_t *bubble = lv_obj_get_child(s_scroll, i);
         int y = lv_obj_get_y(s_scroll) + lv_obj_get_style_pad_top(s_scroll, 0)
-              + (int)i * 86 + 38 - scroll;
+              + (int)i * CARD_PITCH + 38 - scroll;
         if (y + 38 < lv_obj_get_y(s_scroll) || y - 38 > lv_obj_get_y(s_scroll) + lv_obj_get_height(s_scroll)) continue;
         int distance = y - center;
         if (distance < 0) distance = -distance;
@@ -108,12 +140,26 @@ static void curve_cards(void)
     }
 }
 
+static void set_card_label(lv_obj_t *label, const char *text)
+{
+    if (strcmp(lv_label_get_text(label), text)) {
+        lv_obj_set_style_text_font(label, s_font(text), 0);
+        lv_label_set_text(label, text);
+    }
+}
+
 static void card(const char *title, const char *when, int index)
 {
+    lv_obj_t *existing = lv_obj_get_child(s_scroll, index);
+    if (existing) {
+        set_card_label(lv_obj_get_child(existing, 1), title);
+        set_card_label(lv_obj_get_child(existing, 2), when);
+        return;
+    }
     lv_obj_t *bubble = lv_obj_create(s_scroll);
     lv_obj_remove_style_all(bubble);
     lv_obj_set_size(bubble, 350, 76);
-    lv_obj_set_pos(bubble, 0, index * 86);
+    lv_obj_set_pos(bubble, 0, index * CARD_PITCH);
     lv_obj_set_style_radius(bubble, 18, 0);
     muse_theme_set_style_bg_color(bubble, lv_color_hex(COLOR_CARD), 0);
     lv_obj_set_style_bg_opa(bubble, LV_OPA_COVER, 0);
@@ -143,19 +189,21 @@ static void card(const char *title, const char *when, int index)
     lv_label_set_text(label, when);
 }
 
-static void render_cards(void)
+static void render_cards(bool valid, int scroll)
 {
-    bool valid = muse_calendar_parse(s_display, &s_items);
-    lv_obj_clean(s_scroll);
-    lv_obj_scroll_to_y(s_scroll, 0, LV_ANIM_OFF);
+    int wanted = valid && s_items.count ? s_items.count : 1;
+    while (lv_obj_get_child_count(s_scroll) > (uint32_t)wanted) {
+        lv_obj_delete(lv_obj_get_child(s_scroll, -1));
+    }
     if (valid && s_items.count) {
         for (int i = 0; i < s_items.count; i++) card(s_items.items[i].title, s_items.items[i].when, i);
     } else if (valid) {
-        card(s_items.message[0] ? s_items.message : "今天没有日程", s_items.timezone, 0);
+        card("今天没有日程", s_items.timezone, 0);
     } else {
-        card(s_display[0] ? "正在更新日程" : "还没有日程", "联网后将自动同步", 0);
+        card("还没有日程", "联网后将自动同步", 0);
     }
     lv_obj_update_layout(s_scroll);
+    lv_obj_scroll_to_y(s_scroll, scroll, LV_ANIM_OFF);
     curve_cards();
 }
 
@@ -164,20 +212,24 @@ void muse_calendar_build(lv_obj_t *tv, unsigned column, const lv_font_t *(*font_
     s_font = font_for;
     nvs_handle_t h;
     if (nvs_open("muse_calendar", NVS_READONLY, &h) == ESP_OK) {
-        size_t n = sizeof(s_text);
-        if (nvs_get_str(h, "today_agenda", s_text, &n) != ESP_OK) s_text[0] = 0;
+        char *text = heap_caps_malloc(CAL_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        size_t n = CAL_CAP;
+        if (text && nvs_get_str(h, "today_agenda", text, &n) == ESP_OK) {
+            s_agenda_valid = muse_calendar_parse(text, &s_agenda);
+        }
+        free(text);
         int64_t updated = 0;
         nvs_get_i64(h, "updated", &updated);
-        s_updated = (time_t)updated;
         nvs_close(h);
         /* A reboot should not force a fresh query if a recent cache is dated. */
         time_t now = time(NULL);
-        if (s_text[0] && now > 1700000000 && now >= s_updated && now - s_updated < 900) {
-            int64_t age = (int64_t)(now - s_updated) * 1000000;
+        if (s_agenda_valid && now > 1700000000 && now >= updated && now - updated < 900) {
+            int64_t age = (int64_t)(now - updated) * 1000000;
             s_last_refresh = esp_timer_get_time() - age;
             if (!s_last_refresh) s_last_refresh = 1;
         }
     }
+    s_agenda_revision = 1;
     s_revision = 1;
     s_tile = lv_tileview_add_tile(tv, column, 0, column ? LV_DIR_HOR : LV_DIR_RIGHT);
     muse_theme_set_style_bg_color(s_tile, lv_color_black(), 0);
@@ -219,6 +271,9 @@ void muse_calendar_tick(bool visible)
     if (due) refresh();
     s_visible = visible;
     bool loading, failed;
+    bool redraw = false, valid = false;
+    bool can_redraw = visible && !lv_obj_is_scrolling(s_scroll);
+    int scroll = can_redraw ? lv_obj_get_scroll_y(s_scroll) : 0;
     portENTER_CRITICAL(&s_lock);
     /* The session has its own timeout; never launch a duplicate while it is waiting. */
     if (s_loading && !s_failed && esp_timer_get_time() - s_started > 120000000) {
@@ -227,16 +282,27 @@ void muse_calendar_tick(bool visible)
     }
     unsigned rev = s_revision;
     loading = s_loading; failed = s_failed;
-    bool content_changed = visible && s_shown != rev && strcmp(s_display, s_text);
-    if (visible && s_shown != rev) strlcpy(s_display, s_text, sizeof(s_display));
+    if (can_redraw && (!s_cards_rendered || s_shown_agenda != s_agenda_revision)) {
+        redraw = !s_cards_rendered || strcmp(s_items.day, s_agenda.day) ||
+                 !muse_calendar_same_cards(&s_items, &s_agenda);
+        if (strcmp(s_items.day, s_agenda.day)) {
+            scroll = 0;
+        } else if (scroll > 0) {
+            int index = scroll / CARD_PITCH;
+            scroll += (muse_calendar_anchor(&s_items, &s_agenda, index) - index) * CARD_PITCH;
+        }
+        s_items = s_agenda;
+        s_shown_agenda = s_agenda_revision;
+        valid = s_agenda_valid;
+    }
     portEXIT_CRITICAL(&s_lock);
     if (visible && s_curve_pending) curve_cards();
-    if (!visible || s_shown == rev) return;
-    s_shown = rev;
-    if (content_changed || !s_cards_rendered) {
-        render_cards();
+    if (redraw) {
+        render_cards(valid, scroll);
         s_cards_rendered = true;
     }
+    if (!visible || s_shown == rev) return;
+    s_shown = rev;
     char status[128];
     if (failed) strlcpy(status, "暂未同步 - 保留上次日程", sizeof(status));
     else if (loading) strlcpy(status, "正在同步日程", sizeof(status));

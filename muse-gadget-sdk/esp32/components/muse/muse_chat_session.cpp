@@ -87,6 +87,9 @@ extern "C" {
 #if CONFIG_MUSE_LOCAL_TTS
 #include "muse_local_tts.h"
 static uint32_t s_local_tts_id;
+static constexpr int64_t LOCAL_TTS_BUDGET_US = 15000000;
+static int64_t s_local_tts_deadline;
+static bool s_local_tts_waiting, s_local_tts_unavailable;
 #endif
 #if CONFIG_MUSE_REALTIME_VOICE
 #include "muse_voice_call_priv.h"
@@ -1152,6 +1155,10 @@ static void turn_finish(void)
     s_turn.tts_msg = -1;
     s_turn.silent = false;
     s_turn.mp3_len = 0;
+#if CONFIG_MUSE_LOCAL_TTS
+    s_local_tts_deadline = 0;
+    s_local_tts_waiting = s_local_tts_unavailable = false;
+#endif
 #if CONFIG_MUSE_PHOTO_NOTES
     free(s_turn.photo);   /* never sent: the note was cancelled, failed or replaced */
     s_turn.photo = nullptr;
@@ -2194,8 +2201,18 @@ static void start_tts(void)
          */
         m.pcm_start = s_turn.pcm_out;
 #if CONFIG_MUSE_LOCAL_TTS
-        if (muse_settings_speaker_on() && muse_settings_volume() > 0 && s_turn.texts &&
-            muse_local_tts_submit(++s_local_tts_id, s_turn.texts + i * TEXT_MAX)) {
+        if (muse_settings_speaker_on() && muse_settings_volume() > 0 && s_turn.texts) {
+            if (!s_local_tts_deadline) s_local_tts_deadline = now_us() + LOCAL_TTS_BUDGET_US;
+            if (s_local_tts_unavailable || now_us() >= s_local_tts_deadline ||
+                !muse_local_tts_submit(++s_local_tts_id, s_turn.texts + i * TEXT_MAX,
+                                       s_local_tts_deadline)) {
+                s_local_tts_unavailable = true;
+                m.pcm_end = m.pcm_start;
+                m.tts = TTS_FINISHED;
+                show_reply_start(m);
+                return;
+            }
+            s_local_tts_waiting = true;
             m.tts = TTS_ACTIVE;
             s_turn.tts_msg = i;
             s_turn.silent = false;
@@ -2235,20 +2252,31 @@ static void tts_data(const uint8_t *data, size_t len)
 }
 
 #if CONFIG_MUSE_LOCAL_TTS
+static void local_tts_failed(const char *reason)
+{
+    msg_t &message = s_turn.msgs[s_turn.tts_msg];
+    message.pcm_end = message.pcm_start;
+    message.tts = TTS_FINISHED;
+    s_turn.tts_msg = -1;
+    s_local_tts_waiting = false;
+    s_local_tts_unavailable = true;
+    ESP_LOGW(TAG, "local TTS %s; showing text", reason);
+}
+
 static void poll_local_tts(void)
 {
+    if (s_local_tts_waiting && now_us() >= s_local_tts_deadline) {
+        local_tts_failed("timed out");
+    }
     muse_local_tts_result_t result;
     while (muse_local_tts_poll(&result)) {
-        if (result.id == s_local_tts_id && s_turn.phase == P_WAIT_REPLY && s_turn.tts_msg >= 0) {
+        if (s_local_tts_waiting && result.id == s_local_tts_id) {
             if (result.audio && result.size && result.size <= MP3_BUF) {
+                s_local_tts_waiting = false;
                 tts_data(result.audio, result.size);
                 s_turn.mp3_ended = true;
             } else {
-                msg_t &message = s_turn.msgs[s_turn.tts_msg];
-                size_t shown = s_turn.texts ? CAPTION_LEN(s_turn.texts + s_turn.tts_msg * TEXT_MAX) : message.len;
-                message.pcm_frames = (uint32_t)(shown * MIC_RATE / TEXT_CHARS_PER_S);
-                s_turn.silent = true;
-                ESP_LOGW(TAG, "local TTS unavailable; showing captions");
+                local_tts_failed("unavailable");
             }
         }
         free(result.audio);
@@ -2838,6 +2866,9 @@ static void hatch_task(void *arg)
         }
 #endif
         pending_expire(now_us());   /* connected or not */
+#if CONFIG_MUSE_LOCAL_TTS
+        poll_local_tts();
+#endif
         if (!s_connected) {
             if (!muse_wifi_connected()) {
                 s_auto_next_us = 0;
@@ -2874,9 +2905,6 @@ static void hatch_task(void *arg)
         }
         if (s_turn.phase == P_WAIT_REPLY) {
             start_tts();
-#if CONFIG_MUSE_LOCAL_TTS
-            poll_local_tts();
-#endif
             decode();
         }
         if (!s_connected) {
@@ -3117,7 +3145,7 @@ extern "C" void muse_hatch_text_turn(char *text)
 extern "C" bool muse_calendar_request(void)
 {
     if (!muse_hatch_ready()) return false;
-    const char *prompt = "请只查询我已经连接的 Google Calendar，仅列出我日历所在时区今天的事项，按开始时间排序，最多6条。绝不包含明天或以后日期的事项。跨天事项只在今天仍进行时列出。只查询，不创建、修改或删除。必须返回一个JSON对象，不要Markdown或其他文字。格式为：{\"timezone\":\"日历时区\",\"day\":\"今天真实日期YYYY-MM-DD\",\"events\":[{\"date\":\"与day完全相同的日期\",\"when\":\"15:00\",\"title\":\"日程标题\"}],\"message\":\"\"}。day必须按当前真实时间和日历时区确定，不能使用示例日期。when仅含今天的当地开始时间，全天事项注明全天，title只包含简短标题，不含时间、换行或说明。没有事项时events为空，message写今天没有日程。如果无法访问或查询失败，events为空，message明确说明失败，绝不能编造日程。";
+    const char *prompt = "请只查询我已经连接的 Google Calendar，仅列出我日历所在时区今天的事项，按开始时间排序，最多6条。绝不包含明天或以后日期的事项。跨天事项只在今天仍进行时列出。只查询，不创建、修改或删除。必须返回一个JSON对象，不要Markdown或其他文字。格式为：{\"status\":\"ok\",\"timezone\":\"日历时区\",\"day\":\"今天真实日期YYYY-MM-DD\",\"events\":[{\"date\":\"与day完全相同的日期\",\"when\":\"15:00\",\"title\":\"日程标题\"}],\"message\":\"\"}。day必须按当前真实时间和日历时区确定，不能使用示例日期。when仅含今天的当地开始时间，全天事项注明全天，title只包含简短标题，不含时间、换行或说明。没有事项且查询成功时status为ok、events为空。如果无法访问或查询失败，返回{\"status\":\"error\"}，绝不能把查询失败当作没有日程，也不能编造日程。";
     char *text = strdup(prompt);
     if (!text) return false;
     cmd_t cmd{ CMD_CALENDAR, 0, text };

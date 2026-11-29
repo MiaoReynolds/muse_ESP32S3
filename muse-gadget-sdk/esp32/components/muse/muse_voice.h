@@ -72,6 +72,8 @@ float muse_voice_monitor_db(void);
 
 /* Plays a short chirp at the current volume (when idle). */
 void muse_voice_request_chirp(void);
+/* Queues a garden bite sound without blocking the UI. */
+void muse_voice_request_crunch(void);
 
 /* Runs muse_audio_loopback_test() at the current volume (when idle); results go to the log. */
 void muse_voice_request_loopback(void);
